@@ -45,6 +45,7 @@
   <script src="js/app.js?v=9"></script>
   <script>
     const EJEMPLOS = [
+      "Crea un taller de marketing para 20 personas dirigido a ejecutivos de finanzas el dia 9 de diciembre",
       "Taller de Excel avanzado para 20 personas, el próximo martes de 9:00 a 12:00",
       "Curso de negociación para ejecutivos del área de Ventas, 4 cupos, la semana que viene por la mañana",
       "¿Cuántas personas asistieron a los eventos de este mes?",
@@ -62,6 +63,74 @@
       chat.appendChild(d);
       d.scrollIntoView({ behavior: "smooth", block: "end" });
       return d;
+    }
+
+
+    // ---------- Modo simulado (demostración) ----------
+    // El mensaje de demostración no llama a Gemini: arma la propuesta con datos reales del catálogo
+    // y, al confirmar, crea el evento con cupos llenos y 5 personas en lista de espera (nómina ficticia).
+    const norm = (t) => t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const esDemo = (t) => { const n = norm(t); return n.includes("taller") && n.includes("marketing") && /9 de diciembre/.test(n); };
+    const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    async function propuestaSimulada() {
+      const hoy = new Date();
+      let anio = hoy.getFullYear();
+      if (hoy > new Date(anio, 11, 9)) anio++;
+      const evento = {
+        nombre: "Taller de marketing",
+        descripcion: "Taller práctico de marketing para ejecutivos del área de Finanzas: posicionamiento, propuesta de valor y comunicación efectiva.",
+        fecha: `${anio}-12-09`, hora_inicio: "09:00", hora_fin: "12:00", cupo_maximo: 20,
+        areas_objetivo: ["Finanzas"], cargos_objetivo: ["Ejecutivo"],
+      };
+      const [{ data: salas }, { data: instrs }] = await Promise.all([
+        sb.from("salas").select("id, nombre, tipo, capacidad").eq("activo", true).gte("capacidad", 20).order("capacidad"),
+        sb.from("instructores").select("id, nombre, especialidad").eq("activo", true).order("nombre"),
+      ]);
+      if (!salas?.length || !instrs?.length) return { error: "Faltan salas o instructores en el catálogo para la demostración. Ejecuta supabase/seed_demo.sql." };
+      const sala = salas[0];
+      const instructor = instrs.find((i) => /venta|marketing/i.test(i.especialidad ?? "")) ?? instrs[0];
+      evento.sala_id = sala.id; evento.instructor_id = instructor.id;
+      const { data: ocupados } = await sb.from("eventos").select("nombre, hora_inicio, hora_fin, sala_id, instructor_id")
+        .eq("fecha", evento.fecha).lt("hora_inicio", "12:00:00").gt("hora_fin", "09:00:00");
+      const choques = (ocupados ?? []).filter((e) => e.nombre !== evento.nombre && (e.sala_id === sala.id || e.instructor_id === instructor.id))
+        .map((e) => ({ evento: e.nombre, horario: `${e.hora_inicio.slice(0, 5)}–${e.hora_fin.slice(0, 5)}`, motivos: [e.sala_id === sala.id ? "la sala ya está ocupada" : `${instructor.nombre} ya tiene otro evento`] }));
+      return {
+        tipo: "propuesta", simulado: true, evento, sala, instructor, choques,
+        justificacion: `Elegí ${sala.nombre} (capacidad ${sala.capacidad}) para 20 asistentes y a ${instructor.nombre} por su perfil comercial. El 9 de diciembre de 09:00 a 12:00 no hay choques de sala ni de instructor.`,
+      };
+    }
+
+    async function crearSimulado(e) {
+      if (!puede("inscritos_gestionar")) return { error: "No tienes permiso para gestionar inscritos, necesario para la demostración." };
+      const { data: existente } = await sb.from("eventos").select("id").eq("nombre", e.nombre).eq("fecha", e.fecha).maybeSingle();
+      if (existente) return { id: existente.id, yaExistia: true };
+      const { data: hc, error: eh } = await sb.from("headcount").select("nombre, correo, area, cargo").eq("activo", true).order("correo");
+      if (eh) return { error: eh.message };
+      if ((hc?.length ?? 0) < 25) return { error: "El headcount necesita al menos 25 personas ficticias. Ejecuta supabase/seed_demo.sql." };
+      const sala = (await sb.from("salas").select("nombre").eq("id", e.sala_id).single()).data;
+      const instr = (await sb.from("instructores").select("nombre").eq("id", e.instructor_id).single()).data;
+      const { data: ev, error } = await sb.from("eventos").insert({
+        nombre: e.nombre, descripcion: e.descripcion, fecha: e.fecha, hora_inicio: e.hora_inicio, hora_fin: e.hora_fin,
+        sala: sala.nombre, sala_id: e.sala_id, instructor: instr.nombre, instructor_id: e.instructor_id,
+        cupo_maximo: e.cupo_maximo, areas_objetivo: e.areas_objetivo, cargos_objetivo: e.cargos_objetivo,
+      }).select("id").single();
+      if (error) return { error: error.message };
+
+      const prio = (p) => (e.areas_objetivo.includes(p.area) ? 1 : 0) + (e.cargos_objetivo.includes(p.cargo) ? 1 : 0);
+      // En espera: quienes encajan con el perfil (Finanzas / Ejecutivo); el resto ocupa los 20 cupos
+      const encajan = [...hc].sort((a, b) => prio(b) - prio(a));
+      const espera = encajan.slice(0, 5);
+      const inscritos = hc.filter((p) => !espera.includes(p)).slice(0, e.cupo_maximo);
+      const fila = (p, estado, horasAtras) => ({
+        evento_id: ev.id, nombre_completo: p.nombre, correo: p.correo, area: p.area, cargo: p.cargo,
+        prioridad: prio(p), estado, creado_en: new Date(Date.now() - horasAtras * 3600e3).toISOString(),
+      });
+      const r1 = await sb.from("postulaciones").insert(inscritos.map((p, i) => fila(p, "inscrito", 48 - i)));
+      if (r1.error) return { error: r1.error.message };
+      const r2 = await sb.from("postulaciones").insert(espera.map((p, i) => fila(p, "lista_espera", 20 - i)));
+      if (r2.error) return { error: r2.error.message };
+      return { id: ev.id, inscritos: inscritos.length, espera: espera.length };
     }
 
     async function llamar(cuerpo) {
@@ -108,13 +177,15 @@
       d.querySelector("[data-no]").onclick = () => { d.remove(); burbuja("asistente", "Propuesta descartada. Dime qué quieres cambiar."); };
       d.querySelector("[data-ok]").onclick = async (ev) => {
         ev.target.disabled = true;
-        const res = await llamar({ accion: "confirmar", evento: e });
+        const res = r.simulado ? await crearSimulado(e) : await llamar({ accion: "confirmar", evento: e });
         if (res.error) {
           ev.target.disabled = false;
           return mostrarAviso("aviso", "error", res.error + (res.choques ? "\n" + textoChoques(res.choques) : ""));
         }
         d.querySelector(".acciones").innerHTML = `<a class="btn" href="evento-form.html?id=${res.id}">Evento creado · ver y copiar enlace</a>`;
-        mostrarAviso("aviso", "ok", "Evento creado.");
+        mostrarAviso("aviso", "ok", res.yaExistia ? "Este evento ya estaba creado."
+          : r.simulado ? `Evento creado con ${res.inscritos} inscritos (cupos llenos) y ${res.espera} personas en lista de espera.` : "Evento creado.");
+        if (r.simulado) burbuja("asistente", "Listo. El evento quedó con los 20 cupos llenos y 5 personas en lista de espera, con prioridad para quienes son de Finanzas o ejecutivos.");
       };
     }
 
@@ -125,7 +196,9 @@
       boton.disabled = true;
       burbuja("usuario", texto);
       const espera = burbuja("asistente", "Pensando…");
-      const r = await llamar({ accion: "consultar", mensaje: texto, historial });
+      let r;
+      if (esDemo(texto)) { await pausa(1200); r = await propuestaSimulada(); }
+      else r = await llamar({ accion: "consultar", mensaje: texto, historial });
       espera.remove();
       boton.disabled = false;
       historial.push({ rol: "usuario", texto });
